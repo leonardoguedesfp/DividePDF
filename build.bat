@@ -17,7 +17,7 @@ if %ERRORLEVEL% neq 0 (
 
 echo.
 echo Gerando executavel...
-pyinstaller --onefile --windowed --name "DivisorPDF" main.py
+pyinstaller --onefile --windowed --name "DivisorPDF" --hidden-import pikepdf main.py
 
 echo.
 echo Build concluido! Executavel em: dist\DivisorPDF.exe

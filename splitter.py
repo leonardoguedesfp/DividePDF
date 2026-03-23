@@ -1,11 +1,13 @@
-"""PDF splitting logic with real-size incremental packing and bookmark preservation."""
+"""PDF splitting logic with binary search and pikepdf for accurate file sizes."""
 
-import io
 import math
 import os
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 
-from pypdf import PdfReader, PdfWriter
+import pikepdf
+from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 from utils import generate_output_filename, format_size
@@ -30,13 +32,26 @@ class SplitResult:
     skipped: bool = False
 
 
-def _measure_writer_size(writer: PdfWriter) -> int:
-    """Serialize a PdfWriter to memory and return its size in bytes."""
-    buf = io.BytesIO()
-    writer.write(buf)
-    size = buf.tell()
-    buf.close()
-    return size
+def _extract_range(src_pdf: pikepdf.Pdf, start: int, count: int, output_path: str) -> int:
+    """Extract a range of pages from a pikepdf.Pdf and save to disk.
+
+    Uses pikepdf which shares internal resources (fonts, images, streams)
+    correctly, producing files with accurate real sizes.
+
+    Args:
+        src_pdf: The opened source pikepdf.Pdf object.
+        start: 0-based index of the first page.
+        count: Number of pages to extract.
+        output_path: Where to save the extracted PDF.
+
+    Returns:
+        The size of the written file in bytes.
+    """
+    dst = pikepdf.Pdf.new()
+    dst.pages.extend(src_pdf.pages[start:start + count])
+    dst.save(output_path)
+    dst.close()
+    return os.path.getsize(output_path)
 
 
 def _get_bookmarks_for_pages(reader: PdfReader, start_page: int, end_page: int) -> list:
@@ -63,37 +78,23 @@ def _get_bookmarks_for_pages(reader: PdfReader, start_page: int, end_page: int) 
     return bookmarks
 
 
-def _add_bookmarks_to_writer(writer: PdfWriter, bookmarks: list, page_offset: int):
-    """Add bookmarks to a writer, adjusting page numbers by offset."""
-    for bookmark, original_page in bookmarks:
-        try:
-            title = bookmark.title if hasattr(bookmark, "title") else str(bookmark)
-            adjusted_page = original_page - page_offset
-            writer.add_outline_item(title=title, page_number=adjusted_page)
-        except Exception:
-            pass
-
-
-def _save_part(
-    reader: PdfReader,
-    page_indices: list[int],
-    file_path: str,
-    part_number: int,
-) -> str:
-    """Build a final PdfWriter for the given pages, add bookmarks, and save to disk."""
-    writer = PdfWriter()
-    for idx in page_indices:
-        writer.add_page(reader.pages[idx])
-
-    start_page = page_indices[0]
-    end_page = page_indices[-1]
-    bookmarks = _get_bookmarks_for_pages(reader, start_page, end_page)
-    _add_bookmarks_to_writer(writer, bookmarks, start_page)
-
-    output_path = generate_output_filename(file_path, part_number)
-    with open(output_path, "wb") as f:
-        writer.write(f)
-    return output_path
+def _add_bookmarks_to_part(part_path: str, bookmarks: list, page_offset: int):
+    """Add bookmarks to an existing PDF file using pikepdf."""
+    if not bookmarks:
+        return
+    try:
+        with pikepdf.open(part_path, allow_overwriting_input=True) as pdf:
+            with pdf.open_outline() as outline:
+                for bookmark, original_page in bookmarks:
+                    title = bookmark.title if hasattr(bookmark, "title") else str(bookmark)
+                    adjusted_page = original_page - page_offset
+                    if 0 <= adjusted_page < len(pdf.pages):
+                        outline.root.append(
+                            pikepdf.OutlineItem(title, adjusted_page)
+                        )
+            pdf.save(part_path)
+    except Exception:
+        pass
 
 
 def split_pdf(
@@ -104,12 +105,10 @@ def split_pdf(
 ) -> SplitResult:
     """Split a single PDF into parts that respect the size limit.
 
-    Uses incremental real-size measurement: pages are added to a PdfWriter one
-    by one and the writer is serialized to memory to check the *actual* accumulated
-    size, which accounts for shared resources (fonts, images, etc.).
-
-    A skip-ahead optimisation avoids serializing after every single page when the
-    current part is still far below the limit (< 70%).
+    Uses binary search with real disk writes via pikepdf to find the maximum
+    number of pages that fit within the limit. This avoids the size
+    overestimation problem of pypdf's PdfWriter which duplicates shared
+    resources (fonts, images, compressed streams).
     """
     result = SplitResult(
         original_path=file_path,
@@ -117,7 +116,7 @@ def split_pdf(
         total_pages=0,
     )
 
-    # Try to open the PDF
+    # Try to open with pypdf for metadata
     try:
         reader = PdfReader(file_path)
         if reader.is_encrypted:
@@ -145,66 +144,25 @@ def split_pdf(
 
     total_pages = result.total_pages
     generated_files: list[str] = []
-    page_idx = 0  # next page to process
+    cursor = 0  # 0-based index of the first unallocated page
     part_number = 0
+    estimated_parts = math.ceil(result.original_size / max_size_bytes)
+    avg_bytes_per_page = result.original_size / total_pages
 
     if progress_callback:
         progress_callback(0, total_pages, "Dividindo PDF...")
 
-    while page_idx < total_pages:
-        if cancel_check and cancel_check():
-            _cleanup_files(generated_files)
-            result.parts.clear()
-            result.part_sizes.clear()
-            result.error = "Operação cancelada pelo usuário."
-            return result
+    # Open with pikepdf once for all extraction operations
+    try:
+        src_pdf = pikepdf.open(file_path)
+    except Exception as e:
+        result.error = f"Erro ao abrir o PDF com pikepdf: {str(e)}"
+        return result
 
-        part_number += 1
-        writer = PdfWriter()
-        part_page_indices: list[int] = []
-        last_measured_size = 0
-        avg_page_contribution = 0
+    tmp_dir = tempfile.mkdtemp(prefix="dividepdf_")
 
-        # Always add at least the first page
-        writer.add_page(reader.pages[page_idx])
-        part_page_indices.append(page_idx)
-        current_size = _measure_writer_size(writer)
-        last_measured_size = current_size
-
-        if current_size > max_size_bytes:
-            # Single page exceeds limit — emit warning and save it alone
-            result.warnings.append(
-                SplitWarning(
-                    f"Página {page_idx + 1} excede o limite ({format_size(current_size)}) "
-                    f"e foi incluída sozinha na parte {part_number}."
-                )
-            )
-            try:
-                output_path = _save_part(reader, part_page_indices, file_path, part_number)
-            except PermissionError:
-                _cleanup_files(generated_files)
-                result.error = f"Sem permissão de escrita no diretório: {os.path.dirname(file_path)}"
-                return result
-            except Exception as e:
-                _cleanup_files(generated_files)
-                result.error = f"Erro ao salvar parte {part_number}: {str(e)}"
-                return result
-
-            generated_files.append(output_path)
-            result.parts.append(output_path)
-            result.part_sizes.append(os.path.getsize(output_path))
-            page_idx += 1
-
-            if progress_callback:
-                progress_callback(page_idx, total_pages, f"Parte {part_number} gerada")
-            continue
-
-        # avg contribution so far (just the first page)
-        avg_page_contribution = current_size
-        page_idx += 1
-
-        # Add more pages to this part
-        while page_idx < total_pages:
+    try:
+        while cursor < total_pages:
             if cancel_check and cancel_check():
                 _cleanup_files(generated_files)
                 result.parts.clear()
@@ -212,121 +170,131 @@ def split_pdf(
                 result.error = "Operação cancelada pelo usuário."
                 return result
 
-            # Skip-ahead optimisation: if we're well below the limit, estimate
-            # how many pages we can safely add before needing to measure again.
-            remaining_space = max_size_bytes - last_measured_size
-            fill_ratio = last_measured_size / max_size_bytes if max_size_bytes > 0 else 1.0
-
-            if fill_ratio < 0.70 and avg_page_contribution > 0:
-                # Estimate pages that fit in remaining space, use 80% safety margin
-                safe_pages = int((remaining_space * 0.80) / avg_page_contribution)
-                skip_count = max(safe_pages - 1, 0)  # -1 because we'll measure after
-                skip_count = min(skip_count, total_pages - page_idx)
-
-                if skip_count > 0:
-                    for _ in range(skip_count):
-                        writer.add_page(reader.pages[page_idx])
-                        part_page_indices.append(page_idx)
-                        page_idx += 1
-
-                    # Measure after the batch
-                    current_size = _measure_writer_size(writer)
-                    last_measured_size = current_size
-                    avg_page_contribution = current_size / len(part_page_indices)
-
-                    if progress_callback:
-                        progress_callback(page_idx, total_pages, f"Construindo parte {part_number}...")
-
-                    if current_size > max_size_bytes:
-                        # Overshot — need to remove pages until we're under the limit.
-                        # Rebuild writer without the last added pages, removing one at a time.
-                        while len(part_page_indices) > 1 and current_size > max_size_bytes:
-                            page_idx -= 1
-                            part_page_indices.pop()
-                            writer = PdfWriter()
-                            for idx in part_page_indices:
-                                writer.add_page(reader.pages[idx])
-                            current_size = _measure_writer_size(writer)
-                            last_measured_size = current_size
-
-                        if len(part_page_indices) == 1 and current_size > max_size_bytes:
-                            # Single page exceeds limit
-                            result.warnings.append(
-                                SplitWarning(
-                                    f"Página {part_page_indices[0] + 1} excede o limite "
-                                    f"({format_size(current_size)}) e foi incluída sozinha na parte {part_number}."
-                                )
-                            )
-                        break  # close this part
-
-                    if current_size >= max_size_bytes * 0.95:
-                        break  # close enough to limit, close this part
-
-                    continue  # keep adding pages
-
-            # Normal path: add one page, measure
-            writer.add_page(reader.pages[page_idx])
-            part_page_indices.append(page_idx)
-            current_size = _measure_writer_size(writer)
-
-            if current_size > max_size_bytes:
-                # Remove the last page — it pushed us over the limit
-                if len(part_page_indices) > 1:
-                    part_page_indices.pop()
-                    # page_idx stays where it is (this page will start the next part)
-                    # Rebuild writer without the last page
-                    writer = PdfWriter()
-                    for idx in part_page_indices:
-                        writer.add_page(reader.pages[idx])
-                    break
-                else:
-                    # Single page exceeds limit
-                    result.warnings.append(
-                        SplitWarning(
-                            f"Página {page_idx + 1} excede o limite "
-                            f"({format_size(current_size)}) e foi incluída sozinha na parte {part_number}."
-                        )
-                    )
-                    page_idx += 1
-                    break
-
-            last_measured_size = current_size
-            avg_page_contribution = current_size / len(part_page_indices)
-            page_idx += 1
+            part_number += 1
+            remaining = total_pages - cursor
 
             if progress_callback:
-                progress_callback(page_idx, total_pages, f"Construindo parte {part_number}...")
+                progress_callback(
+                    cursor, total_pages,
+                    f"Gerando parte {part_number} de ~{estimated_parts}..."
+                )
 
-        # Save this part
-        if not part_page_indices:
-            continue
+            # Step 1: Quick test — do all remaining pages fit?
+            tmp_path = os.path.join(tmp_dir, f"test_{part_number}.pdf")
+            try:
+                size = _extract_range(src_pdf, cursor, remaining, tmp_path)
+            except PermissionError:
+                _cleanup_files(generated_files)
+                result.error = f"Sem permissão de escrita no diretório temporário."
+                return result
+            except Exception as e:
+                _cleanup_files(generated_files)
+                result.error = f"Erro ao extrair páginas: {str(e)}"
+                return result
 
+            if size <= max_size_bytes:
+                # All remaining pages fit — this is the last part
+                output_path = generate_output_filename(file_path, part_number)
+                shutil.move(tmp_path, output_path)
+
+                # Add bookmarks
+                start_page = cursor
+                end_page = cursor + remaining - 1
+                bookmarks = _get_bookmarks_for_pages(reader, start_page, end_page)
+                _add_bookmarks_to_part(output_path, bookmarks, start_page)
+
+                final_size = os.path.getsize(output_path)
+                generated_files.append(output_path)
+                result.parts.append(output_path)
+                result.part_sizes.append(final_size)
+
+                if progress_callback:
+                    progress_callback(total_pages, total_pages, f"Parte {part_number} gerada")
+                break
+
+            # Step 2: Smart initial estimate
+            pages_estimate = max(1, int(max_size_bytes / avg_bytes_per_page))
+            pages_estimate = min(pages_estimate, remaining)
+
+            # Test the estimate
+            size = _extract_range(src_pdf, cursor, pages_estimate, tmp_path)
+
+            if size <= max_size_bytes:
+                # Estimate fits — binary search between estimate and min(estimate*2, remaining)
+                lo = pages_estimate + 1
+                hi = min(pages_estimate * 2, remaining)
+                best = pages_estimate
+            else:
+                # Estimate too large — binary search between 1 and estimate-1
+                lo = 1
+                hi = pages_estimate - 1
+                best = 1  # at minimum 1 page
+
+            # Step 3: Binary search for the maximum number of pages that fit
+            while lo <= hi:
+                if cancel_check and cancel_check():
+                    _cleanup_files(generated_files)
+                    result.parts.clear()
+                    result.part_sizes.clear()
+                    result.error = "Operação cancelada pelo usuário."
+                    return result
+
+                mid = (lo + hi) // 2
+                size = _extract_range(src_pdf, cursor, mid, tmp_path)
+
+                if size <= max_size_bytes:
+                    best = mid  # mid pages fit, try more
+                    lo = mid + 1
+                else:
+                    hi = mid - 1  # mid pages don't fit, try fewer
+
+            # Generate the final part with 'best' pages
+            output_path = generate_output_filename(file_path, part_number)
+            _extract_range(src_pdf, cursor, best, tmp_path)
+            shutil.move(tmp_path, output_path)
+
+            final_size = os.path.getsize(output_path)
+
+            # Check if single page exceeds limit
+            if best == 1 and final_size > max_size_bytes:
+                result.warnings.append(
+                    SplitWarning(
+                        f"Página {cursor + 1} excede o limite ({format_size(final_size)}) "
+                        f"e foi incluída sozinha na parte {part_number}."
+                    )
+                )
+
+            # Add bookmarks
+            start_page = cursor
+            end_page = cursor + best - 1
+            bookmarks = _get_bookmarks_for_pages(reader, start_page, end_page)
+            _add_bookmarks_to_part(output_path, bookmarks, start_page)
+
+            # Update final size after bookmark addition
+            final_size = os.path.getsize(output_path)
+            generated_files.append(output_path)
+            result.parts.append(output_path)
+            result.part_sizes.append(final_size)
+
+            cursor += best
+
+            # Update average bytes per page based on actual results so far
+            if cursor > 0 and part_number > 0:
+                total_written = sum(result.part_sizes)
+                avg_bytes_per_page = total_written / cursor
+
+            if progress_callback:
+                progress_callback(cursor, total_pages, f"Parte {part_number} gerada")
+
+    finally:
+        src_pdf.close()
+        # Clean up temp directory
         try:
-            output_path = _save_part(reader, part_page_indices, file_path, part_number)
-        except PermissionError:
-            _cleanup_files(generated_files)
-            result.error = f"Sem permissão de escrita no diretório: {os.path.dirname(file_path)}"
-            return result
-        except Exception as e:
-            _cleanup_files(generated_files)
-            result.error = f"Erro ao salvar parte {part_number}: {str(e)}"
-            return result
-
-        generated_files.append(output_path)
-        result.parts.append(output_path)
-        result.part_sizes.append(os.path.getsize(output_path))
-
-        if progress_callback:
-            progress_callback(page_idx, total_pages, f"Parte {part_number} gerada")
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        except Exception:
+            pass
 
     return result
-
-
-def _cleanup_partial_files(result: SplitResult):
-    """Remove any partially generated files."""
-    _cleanup_files(result.parts)
-    result.parts.clear()
-    result.part_sizes.clear()
 
 
 def _cleanup_files(file_list: list[str]):

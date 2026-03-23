@@ -284,8 +284,8 @@ class TestPackingEfficiency:
                     f"Part {i+1} has {len(reader.pages)} pages and size {size} > limit {limit}"
                 )
 
-    def test_parts_are_well_filled(self, multi_page_pdf):
-        """Each part (except the last) should use at least 70% of the limit."""
+    def test_parts_are_well_filled_85_percent(self, multi_page_pdf):
+        """Each part (except the last) should use at least 85% of the limit."""
         file_size = os.path.getsize(multi_page_pdf)
         limit = file_size // 4
 
@@ -294,15 +294,14 @@ class TestPackingEfficiency:
         assert result.error is None
         assert len(result.parts) >= 2
 
-        # Check all parts except the last are at least 70% full
+        # Check all parts except the last are at least 85% full
         for i, size in enumerate(result.part_sizes[:-1]):
             reader = PdfReader(result.parts[i])
             page_count = len(reader.pages)
-            # Only check multi-page parts (single-page parts near limit are ok)
             if page_count > 1:
-                assert size >= limit * 0.70, (
+                assert size >= limit * 0.85, (
                     f"Part {i+1} is only {size} bytes ({size/limit*100:.0f}% of limit {limit}), "
-                    f"should be >= 70%"
+                    f"should be >= 85%"
                 )
 
     def test_acceptance_criterion_proportional(self, tmp_dir):
@@ -366,11 +365,19 @@ class TestPackingEfficiency:
             f"(file_size={file_size}, limit={limit}, ideal={ideal})"
         )
 
+        # 85% fill criterion: non-last parts should be well-filled
+        for i, size in enumerate(result.part_sizes[:-1]):
+            reader = PdfReader(result.parts[i])
+            if len(reader.pages) > 1:
+                assert size >= limit * 0.85, (
+                    f"Part {i+1} is only {size} bytes ({size/limit*100:.0f}% of limit {limit}), "
+                    f"should be >= 85%"
+                )
+
     def test_heavy_page_among_light_ones(self, tmp_dir):
         """A single heavy page (> limit) among light pages should be isolated with a warning."""
         from reportlab.lib.pagesizes import A4
         from reportlab.pdfgen import canvas as cv
-        import io
 
         path = os.path.join(tmp_dir, "mixed_heavy.pdf")
         c = cv.Canvas(path, pagesize=A4)
@@ -400,15 +407,19 @@ class TestPackingEfficiency:
 
         c.save()
 
-        # Find a limit that's above light pages but below the heavy page
-        # First, measure the heavy page size
-        from pypdf import PdfReader as PR
-        reader = PR(path)
-        from splitter import _measure_writer_size
-        from pypdf import PdfWriter as PW
-        w = PW()
-        w.add_page(reader.pages[5])  # the heavy page
-        heavy_size = _measure_writer_size(w)
+        # Measure the heavy page size using pikepdf
+        import pikepdf
+        src = pikepdf.open(path)
+        dst = pikepdf.Pdf.new()
+        dst.pages.extend(src.pages[5:6])
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+            tmp_path = tmp.name
+        dst.save(tmp_path)
+        dst.close()
+        heavy_size = os.path.getsize(tmp_path)
+        os.unlink(tmp_path)
+        src.close()
 
         # Set limit between light page size and heavy page size
         limit = heavy_size // 2
@@ -424,3 +435,59 @@ class TestPackingEfficiency:
         # Should have a warning about the heavy page
         has_warning = any("excede o limite" in w.message for w in result.warnings)
         assert has_warning, "Expected a warning about the oversized page"
+
+
+class TestSmallPDFNoSplit:
+    """Test that a PDF smaller than the limit is not split."""
+
+    def test_pdf_below_limit_not_split(self, tmp_dir):
+        """A 3 MB PDF with 10 MB limit should not be split."""
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen import canvas as cv
+
+        path = os.path.join(tmp_dir, "small_3mb.pdf")
+        c = cv.Canvas(path, pagesize=A4)
+        for i in range(10):
+            c.setFont("Helvetica", 12)
+            for line in range(20):
+                c.drawString(72, A4[1] - 72 - (line * 20), f"Page {i+1}, line {line+1}")
+            c.showPage()
+        c.save()
+
+        result = split_pdf(path, 10 * 1024 * 1024)
+        assert result.skipped is True
+        assert len(result.parts) == 0
+
+
+class TestSingleHeavyPage:
+    """Test a single page that exceeds the limit."""
+
+    def test_single_heavy_page_produces_one_part_with_warning(self, tmp_dir):
+        """A single page of 15 MB equivalent with 10 MB limit should produce 1 part with warning."""
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen import canvas as cv
+
+        path = os.path.join(tmp_dir, "single_heavy.pdf")
+        c = cv.Canvas(path, pagesize=A4)
+        # Create a very heavy single page
+        c.setFont("Helvetica", 12)
+        c.drawString(72, A4[1] - 72, "Very heavy single page")
+        for y in range(120):
+            for x in range(40):
+                c.setFillColorRGB(x / 40.0, y / 120.0, 0.5)
+                c.rect(x * 14 + 5, y * 7 + 5, 12, 5, fill=1)
+        c.showPage()
+        c.save()
+
+        file_size = os.path.getsize(path)
+        # Set limit to half the file size to ensure it exceeds
+        limit = file_size // 2
+        if limit < 1024:
+            limit = 1024
+
+        result = split_pdf(path, limit)
+
+        assert result.error is None
+        assert len(result.parts) == 1
+        assert len(result.warnings) > 0
+        assert any("excede o limite" in w.message for w in result.warnings)
