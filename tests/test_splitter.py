@@ -1,11 +1,12 @@
 """Tests for PDF splitting logic."""
 
+import math
 import os
 
 import pytest
 from pypdf import PdfReader
 
-from splitter import split_pdf, estimate_page_size, check_write_permission
+from splitter import split_pdf, check_write_permission
 
 
 class TestSplitUniformPages:
@@ -14,7 +15,6 @@ class TestSplitUniformPages:
     def test_splits_into_multiple_parts(self, multi_page_pdf):
         """A 20-page PDF with a very small limit should produce multiple parts."""
         file_size = os.path.getsize(multi_page_pdf)
-        # Set limit to ~1/4 of the file size to force multiple parts
         limit = file_size // 4
 
         result = split_pdf(multi_page_pdf, limit)
@@ -22,7 +22,6 @@ class TestSplitUniformPages:
         assert result.error is None
         assert not result.skipped
         assert len(result.parts) >= 2
-        # All parts should be valid PDFs
         for part_path in result.parts:
             assert os.path.exists(part_path)
             reader = PdfReader(part_path)
@@ -62,10 +61,11 @@ class TestSplitHeterogeneousPages:
 
         assert result.error is None
         for i, size in enumerate(result.part_sizes):
-            # Parts with single pages that exceed limit are allowed
             reader = PdfReader(result.parts[i])
             if len(reader.pages) > 1:
-                assert size <= limit * 1.1  # 10% tolerance for overhead
+                assert size <= limit, (
+                    f"Part {i+1} ({size} bytes, {len(reader.pages)} pages) exceeds limit ({limit} bytes)"
+                )
 
     def test_all_pages_preserved(self, heterogeneous_pdf):
         """Total pages across all parts should equal the original."""
@@ -83,7 +83,7 @@ class TestBelowLimit:
 
     def test_skipped_when_below_limit(self, small_pdf):
         """A small PDF should be skipped when limit is large."""
-        result = split_pdf(small_pdf, 100 * 1024 * 1024)  # 100 MB limit
+        result = split_pdf(small_pdf, 100 * 1024 * 1024)
 
         assert result.skipped is True
         assert len(result.parts) == 0
@@ -96,8 +96,7 @@ class TestSinglePageAboveLimit:
 
     def test_oversized_page_warning(self, heterogeneous_pdf):
         """Should warn when a single page exceeds the limit."""
-        # Use a very small limit to trigger oversized page
-        result = split_pdf(heterogeneous_pdf, 1024)  # 1 KB limit
+        result = split_pdf(heterogeneous_pdf, 1024)
 
         assert result.error is None
         assert len(result.warnings) > 0
@@ -106,9 +105,8 @@ class TestSinglePageAboveLimit:
 
     def test_oversized_page_included_alone(self, heterogeneous_pdf):
         """Oversized pages should be in a part by themselves."""
-        result = split_pdf(heterogeneous_pdf, 1024)  # 1 KB limit
+        result = split_pdf(heterogeneous_pdf, 1024)
 
-        # With 1KB limit, most pages will be alone in their parts
         assert len(result.parts) > 0
         for part_path in result.parts:
             reader = PdfReader(part_path)
@@ -142,7 +140,6 @@ class TestBookmarkPreservation:
         assert result.error is None
         assert len(result.parts) >= 2
 
-        # Check that at least some parts have bookmarks
         found_bookmarks = False
         for part_path in result.parts:
             reader = PdfReader(part_path)
@@ -164,7 +161,7 @@ class TestSinglePagePDF:
 
     def test_single_page_above_limit(self, single_page_pdf):
         """A 1-page PDF above the limit should generate 1 part with a warning."""
-        result = split_pdf(single_page_pdf, 1)  # 1 byte limit
+        result = split_pdf(single_page_pdf, 1)
 
         assert result.error is None
         assert not result.skipped
@@ -194,7 +191,7 @@ class TestSpecialFilenames:
 
     def test_special_chars_in_name(self, special_name_pdf):
         """Should handle accents, spaces, brackets in filenames."""
-        result = split_pdf(special_name_pdf, 1)  # Force split
+        result = split_pdf(special_name_pdf, 1)
 
         assert result.error is None
         for part_path in result.parts:
@@ -225,7 +222,6 @@ class TestCancellation:
         result = split_pdf(multi_page_pdf, 1, cancel_check=cancel_check)
         assert result.error is not None
         assert "cancelada" in result.error.lower()
-        # Partial files should be cleaned up
         for p in result.parts:
             assert not os.path.exists(p)
 
@@ -254,3 +250,177 @@ class TestOriginalUnmodified:
         assert os.path.getsize(multi_page_pdf) == original_size
         with open(multi_page_pdf, "rb") as f:
             assert hash(f.read()) == original_hash
+
+
+class TestPackingEfficiency:
+    """Test that parts are packed efficiently — minimal number of parts generated."""
+
+    def test_efficient_part_count(self, heterogeneous_pdf):
+        """Number of parts should be close to ceil(total_size / limit)."""
+        file_size = os.path.getsize(heterogeneous_pdf)
+        limit = file_size // 3
+
+        result = split_pdf(heterogeneous_pdf, limit)
+
+        assert result.error is None
+        ideal_parts = math.ceil(file_size / limit)
+        # Allow at most 1 extra part beyond the ideal
+        assert len(result.parts) <= ideal_parts + 1, (
+            f"Generated {len(result.parts)} parts, expected at most {ideal_parts + 1} "
+            f"(file={file_size}, limit={limit})"
+        )
+
+    def test_no_part_exceeds_limit_strict(self, heterogeneous_pdf):
+        """No multi-page part should exceed the limit."""
+        file_size = os.path.getsize(heterogeneous_pdf)
+        limit = file_size // 3
+
+        result = split_pdf(heterogeneous_pdf, limit)
+
+        for i, size in enumerate(result.part_sizes):
+            reader = PdfReader(result.parts[i])
+            if len(reader.pages) > 1:
+                assert size <= limit, (
+                    f"Part {i+1} has {len(reader.pages)} pages and size {size} > limit {limit}"
+                )
+
+    def test_parts_are_well_filled(self, multi_page_pdf):
+        """Each part (except the last) should use at least 70% of the limit."""
+        file_size = os.path.getsize(multi_page_pdf)
+        limit = file_size // 4
+
+        result = split_pdf(multi_page_pdf, limit)
+
+        assert result.error is None
+        assert len(result.parts) >= 2
+
+        # Check all parts except the last are at least 70% full
+        for i, size in enumerate(result.part_sizes[:-1]):
+            reader = PdfReader(result.parts[i])
+            page_count = len(reader.pages)
+            # Only check multi-page parts (single-page parts near limit are ok)
+            if page_count > 1:
+                assert size >= limit * 0.70, (
+                    f"Part {i+1} is only {size} bytes ({size/limit*100:.0f}% of limit {limit}), "
+                    f"should be >= 70%"
+                )
+
+    def test_acceptance_criterion_proportional(self, tmp_dir):
+        """Acceptance test: packing efficiency holds with heterogeneous pages.
+
+        Creates a ~5 MB PDF with mixed heavy/light pages, splits at ~1 MB.
+        Verifies parts <= ceil(size/limit) + 1 and no part exceeds the limit.
+        This validates the same logic that applies to 56 MB / 10 MB at smaller scale.
+        """
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen import canvas as cv
+
+        path = os.path.join(tmp_dir, "acceptance_test.pdf")
+        c = cv.Canvas(path, pagesize=A4)
+
+        # ~100 pages: every 3rd is heavy (graphics), rest are text
+        num_pages = 100
+        for i in range(1, num_pages + 1):
+            c.setFont("Helvetica", 11)
+            if i % 3 == 0:
+                for y in range(60):
+                    for x in range(25):
+                        c.setFillColorRGB(x / 25.0, y / 60.0, (i % 10) / 10.0)
+                        c.rect(x * 23 + 5, y * 13 + 5, 21, 11, fill=1)
+            else:
+                for line in range(40):
+                    c.drawString(
+                        50,
+                        A4[1] - 50 - (line * 18),
+                        f"Pg {i} L{line+1}: Lorem ipsum dolor sit amet, consectetur. "
+                        f"Sed do eiusmod tempor incididunt ut labore et dolore magna.",
+                    )
+            c.showPage()
+        c.save()
+
+        file_size = os.path.getsize(path)
+        # Split into parts of ~1/5 of the file size
+        limit = file_size // 5
+
+        result = split_pdf(path, limit)
+
+        assert result.error is None
+        assert not result.skipped
+
+        # All pages preserved
+        total_pages = sum(len(PdfReader(p).pages) for p in result.parts)
+        assert total_pages == num_pages
+
+        # No multi-page part exceeds the limit
+        for i, size in enumerate(result.part_sizes):
+            reader = PdfReader(result.parts[i])
+            if len(reader.pages) > 1:
+                assert size <= limit, (
+                    f"Part {i+1} ({size} bytes, {len(reader.pages)} pages) exceeds limit ({limit})"
+                )
+
+        # Efficient packing: at most ceil(file_size/limit) + 1
+        ideal = math.ceil(file_size / limit)
+        assert len(result.parts) <= ideal + 1, (
+            f"Generated {len(result.parts)} parts, expected at most {ideal + 1} "
+            f"(file_size={file_size}, limit={limit}, ideal={ideal})"
+        )
+
+    def test_heavy_page_among_light_ones(self, tmp_dir):
+        """A single heavy page (> limit) among light pages should be isolated with a warning."""
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen import canvas as cv
+        import io
+
+        path = os.path.join(tmp_dir, "mixed_heavy.pdf")
+        c = cv.Canvas(path, pagesize=A4)
+
+        # 5 light text pages
+        for i in range(5):
+            c.setFont("Helvetica", 12)
+            for line in range(10):
+                c.drawString(72, A4[1] - 72 - (line * 20), f"Light page {i+1}, line {line+1}")
+            c.showPage()
+
+        # 1 very heavy page (page 6)
+        c.setFont("Helvetica", 12)
+        c.drawString(72, A4[1] - 72, "HEAVY PAGE")
+        for y in range(80):
+            for x in range(30):
+                c.setFillColorRGB(x / 30.0, y / 80.0, 0.3)
+                c.rect(x * 19 + 5, y * 10 + 5, 17, 8, fill=1)
+        c.showPage()
+
+        # 5 more light pages
+        for i in range(5):
+            c.setFont("Helvetica", 12)
+            for line in range(10):
+                c.drawString(72, A4[1] - 72 - (line * 20), f"Light page {i+7}, line {line+1}")
+            c.showPage()
+
+        c.save()
+
+        # Find a limit that's above light pages but below the heavy page
+        # First, measure the heavy page size
+        from pypdf import PdfReader as PR
+        reader = PR(path)
+        from splitter import _measure_writer_size
+        from pypdf import PdfWriter as PW
+        w = PW()
+        w.add_page(reader.pages[5])  # the heavy page
+        heavy_size = _measure_writer_size(w)
+
+        # Set limit between light page size and heavy page size
+        limit = heavy_size // 2
+        if limit < 1024:
+            limit = 1024
+
+        result = split_pdf(path, limit)
+
+        assert result.error is None
+        total_pages = sum(len(PdfReader(p).pages) for p in result.parts)
+        assert total_pages == 11
+
+        # Should have a warning about the heavy page
+        has_warning = any("excede o limite" in w.message for w in result.warnings)
+        assert has_warning, "Expected a warning about the oversized page"
